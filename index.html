@@ -57,34 +57,57 @@ function migrateQ(o){o=o||DB;
 migrateQ();
 
 DB.fb=DB.fb||{};DB.waste=DB.waste||{};DB.cfg=DB.cfg||null;DB.stop=DB.stop||{};DB.mc=DB.mc||{};
-const save=()=>{try{localStorage.setItem("bsg",JSON.stringify(DB))}catch(e){}syncSoon()};
+let DIRTY=false,PHUP=true;const save=()=>{DIRTY=true;try{localStorage.setItem("bsg",JSON.stringify(DB))}catch(e){}syncSoon()};
 /* ---- automatic cloud sync: the Vercel /api functions talk to Supabase. Nothing to type: your login PIN is the key. ---- */
 const WEB=/^https?:$/.test(location.protocol),SYA=()=>WEB&&me?{uid:me.id,pin:me.pin}:null;
 let SYT=null,SYB=false,SYS={st:"off",m:"",err:""},SRVU=[];
-const syncSoon=()=>{if(!SYA())return;clearTimeout(SYT);SYT=setTimeout(syncNow,4000)};
+const syncSoon=d=>{if(!SYA())return;clearTimeout(SYT);SYT=setTimeout(syncNow,d==null?4000:d)};
 async function api(op,body){const c=SYA();if(!c)throw new Error("not logged in");const r=await fetch("/api/"+(op=="pull"||op=="push"?"sync":"photo"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...body,op,uid:c.uid,pin:c.pin})});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||j.error||("HTTP "+r.status));return j}
+const sid=q=>q.start?"s"+q.start:"x"+((q.sub&&q.sub.at)||"0");
+const sStart=q=>q.start||0,sAt=q=>String((q.sub&&q.sub.at)||"");
+function mergeRec(s,l){
+  if(!s)return l;if(!l)return s;
+  const base=(s.prev||[]).length>(l.prev||[]).length?s:l,oth=base===s?l:s;
+  const prev=[...(base.prev||[])],seen=new Set(prev.map(sid));
+  const add=q=>{if(q&&!seen.has(sid(q))){seen.add(sid(q));prev.push(q)}};
+  (oth.prev||[]).forEach(add);
+  if(oth.sub&&sid(oth)!==sid(base))add({a:oth.a,old:oth.old,h:oth.h,rounds:oth.rounds,sub:oth.sub,start:oth.start,insp:oth.insp});
+  prev.sort((x,y)=>sStart(x)-sStart(y)||sAt(x).localeCompare(sAt(y)));
+  return prev.length?{...base,prev}:base}
+function mergeRecs(s,l){const o={};new Set([...Object.keys(s),...Object.keys(l)]).forEach(k=>{o[k]=mergeRec(s[k],l[k])});return o}
 function mergeDB(s,l,first){
   const m=o=>({...(s[o]||{}),...(l[o]||{})}),u=new Map();
   (first?[...(l.users||[]),...(s.users||[])]:[...(s.users||[]),...(l.users||[])]).forEach(x=>u.set(x.id,x));
   const lg2=new Map();[...(s.log||[]),...(l.log||[])].forEach(x=>lg2.set(x.at+"|"+x.by+"|"+x.t,x));
-  return{users:[...u.values()],rec:m("rec"),fb:m("fb"),waste:m("waste"),stop:m("stop"),mc:m("mc"),cfg:l.cfg||s.cfg||null,qv:3,log:[...lg2.values()].sort((a,b)=>a.at<b.at?-1:1)}}
+  return{users:[...u.values()],rec:mergeRecs(s.rec||{},l.rec||{}),fb:m("fb"),waste:m("waste"),stop:m("stop"),mc:m("mc"),cfg:l.cfg||s.cfg||null,qv:3,log:[...lg2.values()].sort((a,b)=>a.at<b.at?-1:1)}}
 async function upPhotos(){let all=[];try{all=await phAll()}catch(e){return}for(const o of all.filter(x=>!x.up)){const b64=await new Promise(ok=>{const fr=new FileReader();fr.onload=()=>ok(String(fr.result).split(",")[1]);fr.readAsDataURL(o.blob)});await api("upload",{name:o.path,b64});o.up=1;await phPut(o)}}
 const syncChip=()=>SYA()?`<span class="sy ${SYS.st}" onclick="syncTap()">● ${esc(SYS.m||"Sync")}</span>`:"";
 function syncUI(){const e=document.querySelector("#h .sy");if(e){e.className="sy "+SYS.st;e.textContent="● "+SYS.m}}
 function syncTap(){if(SYS.st=="err"&&SYS.err)alert(SYS.err);syncNow()}
 async function syncNow(){
-  if(!SYA()||SYB||!navigator.onLine)return;SYB=true;SYS={st:"wip",m:"Syncing...",err:""};syncUI();
+  if(!SYA()||SYB||!navigator.onLine)return;SYB=true;SYS={st:"wip",m:"Syncing...",err:""};syncUI();let fresh=false;
+  const okMsg=()=>{SYS={st:"ok",m:"Synced "+new Date().toTimeString().slice(0,5),err:""}};
   try{
     for(let i=0;i<3;i++){
-      const p=await api("pull",{});
-      if(p.data&&p.data.users){migrateQ(p.data);Object.assign(DB,mergeDB(p.data,DB,false))}
+      const p=await api("pull",{}),before=JSON.stringify(DB.rec);
+      if(p.data&&p.data.users){
+        migrateQ(p.data);Object.assign(DB,mergeDB(p.data,DB,false));if(JSON.stringify(DB.rec)!==before)fresh=true;
+        const same=["rec","fb","waste","stop","mc"].every(k=>JSON.stringify(DB[k]||{})===JSON.stringify(p.data[k]||{}))&&(DB.log||[]).length===(p.data.log||[]).length&&DB.users.length===p.data.users.length;
+        if(!DIRTY&&same){okMsg();break}}
+      DIRTY=false;
       const r=await api("push",{data:DB,version:p.version});
-      if(r.ok){SYS={st:"ok",m:"Synced "+new Date().toTimeString().slice(0,5),err:""};break}
+      if(r.ok){okMsg();break}
+      DIRTY=true;
       if(i==2)SYS={st:"wip",m:"Busy, will retry",err:""}}
     try{localStorage.setItem("bsg",JSON.stringify(DB))}catch(e){}
-    try{await upPhotos()}catch(e){SYS.m+=" (photos waiting)"}
-  }catch(e){SYS={st:"err",m:"Not synced",err:"Sync problem: "+e.message}}
-  SYB=false;syncUI()}
+    if(PHUP){PHUP=false;try{await upPhotos()}catch(e){PHUP=true;SYS.m+=" (photos waiting)"}}
+  }catch(e){DIRTY=true;SYS={st:"err",m:"Not synced",err:"Sync problem: "+e.message}}
+  SYB=false;syncUI();
+  if(fresh){const ae=document.activeElement;if(!(ae&&/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)))render()}
+  if((DIRTY||PHUP)&&SYS.st!="err")syncSoon(3000)}
+setInterval(()=>{if(document.visibilityState=="visible")syncNow()},30000);
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState=="visible"||DIRTY)syncNow()});
+window.addEventListener("online",()=>syncNow());
 async function loadSrvUsers(){if(!WEB)return;try{const r=await fetch("/api/sync",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({op:"users"})});if(r.ok){const j=await r.json();SRVU=(j.users||[]).map(u=>({cats:[],...u}));if(!me)render()}}catch(e){}}
 const $=s=>document.querySelector(s),esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const today=()=>new Date().toISOString().slice(0,10);
@@ -362,7 +385,7 @@ async function shrink(file,label){
 async function addPhoto(i,inp){
   const f=inp.files&&inp.files[0];inp.value="";if(!f)return;const r=R(ci);if(r.sub)return;const a=r.a[i];if(!a)return alert("Answer the question first.");a.ph=a.ph||[];if(a.ph.length>=3)return alert("Maximum 3 photos per question.");
   try{const blob=await shrink(f,site+" · "+CATS[ci].n+" · "+date+" "+hm(Date.now())),id="p"+Date.now().toString(36)+Math.random().toString(36).slice(2,6),path=(site+"/"+date+"/"+id+".jpg").replace(/[^\w\-\/.]/g,"_");
-    await phPut({id,blob,path,up:0,at:Date.now()});a.ph.push({id,p:path,kb:Math.round(blob.size/1024)});lg("Photo added: "+CATS[ci].n+", "+site+", "+date+" ("+Math.round(f.size/1024)+" KB shrunk to "+Math.round(blob.size/1024)+" KB)");save();render();syncSoon()}
+    await phPut({id,blob,path,up:0,at:Date.now()});PHUP=true;a.ph.push({id,p:path,kb:Math.round(blob.size/1024)});lg("Photo added: "+CATS[ci].n+", "+site+", "+date+" ("+Math.round(f.size/1024)+" KB shrunk to "+Math.round(blob.size/1024)+" KB)");save();render();syncSoon()}
   catch(e){alert("Could not add the photo: "+e.message)}}
 function delPhoto(i,n){const r=R(ci);if(r.sub)return;const a=r.a[i];if(!a||!a.ph)return;appConfirm("Remove this photo?",()=>{const x=a.ph.splice(n,1)[0];if(x)phDel(x.id).catch(()=>{});lg("Photo removed: "+CATS[ci].n+", "+site+", "+date);save();render()})}
 async function hydratePh(){for(const el of[...document.querySelectorAll("img[data-ph]")]){try{const o=await phGet(el.dataset.ph);if(o){el.src=URL.createObjectURL(o.blob);continue}if(SYA()){const r=await api("sign",{name:el.dataset.pp});el.src=r.url}}catch(e){}}}
